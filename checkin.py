@@ -536,22 +536,56 @@ def _page_snapshot(state: dict) -> dict:
     }
 
 
+def _restore_chess_window_foreground(logger: logging.Logger) -> None:
+    """签到用 Edge 会把浏览器拉到前台盖住桌面上的 JJ 象棋，导致挂机对局超时被判负。
+    无论签到成功失败，结束后把「JJ象棋」窗口抬回非置顶窗口最上层（不关闭/最小化浏览器）。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        found = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd, _lparam):
+            if user32.IsWindowVisible(hwnd):
+                buf = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, buf, 256)
+                if buf.value == "JJ象棋":
+                    found.append(hwnd)
+            return True
+
+        user32.EnumWindows(_cb, 0)
+        for hwnd in found:
+            flags = 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, flags)  # HWND_TOPMOST
+            user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, flags)  # HWND_NOTOPMOST
+        if found:
+            logger.info("已把 JJ 象棋窗口恢复到前台可见，避免遮挡导致挂机超时")
+    except Exception as exc:
+        logger.debug("恢复 JJ 窗口前台失败: %s", exc)
+
+
 def run_and_record(argv=None) -> int:
     """执行签到并落盘结果：成功写 last_success.json 并清失败指针；失败写工单给 WorkBuddy 排查。"""
+    logger = logging.getLogger("redcao-checkin")
     args_list = list(sys.argv[1:] if argv is None else argv)
-    if "--dry-run" in args_list:
-        return main(argv)
     try:
-        code = main(argv)
-    except Exception as exc:
-        logging.getLogger("redcao-checkin").exception("未捕获异常: %s", exc)
-        record_failure(EXIT_ERROR, f"未捕获异常: {exc!r}", stage="exception")
-        return EXIT_ERROR
-    if code == EXIT_OK:
-        record_success(_LAST_LOG.get("message") or "")
-    else:
-        record_failure(code, _LAST_LOG.get("message") or "")
-    return code
+        if "--dry-run" in args_list:
+            return main(argv)
+        try:
+            code = main(argv)
+        except Exception as exc:
+            logger.exception("未捕获异常: %s", exc)
+            record_failure(EXIT_ERROR, f"未捕获异常: {exc!r}", stage="exception")
+            return EXIT_ERROR
+        if code == EXIT_OK:
+            record_success(_LAST_LOG.get("message") or "")
+        else:
+            record_failure(code, _LAST_LOG.get("message") or "")
+        return code
+    finally:
+        _restore_chess_window_foreground(logger)
 
 
 def _restore_tab(prev_selected_tab, dashboard_tab, created_tab: bool, logger: logging.Logger):
