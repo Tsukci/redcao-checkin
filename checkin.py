@@ -272,16 +272,63 @@ def is_tab_selected(tab) -> bool | None:
 
 
 def select_tab(tab) -> bool:
+    # 注意：不要对标签调用 ScrollItemPattern.ScrollIntoView()。Edge 垂直/多标签时标签列表是
+    # 虚拟化的，滚动会让 UIA 标签代理错位（代理指向别的标签），实测反而导致切错标签。
     try:
         tab.GetSelectionItemPattern().Select()
         return True
     except Exception:
         pass
     try:
-        tab.Click()
+        tab.Click(simulateMove=False)
         return True
     except Exception:
         return False
+
+
+def wait_tab_selected(tab, timeout: float) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if is_tab_selected(tab) is True:
+            return True
+        time.sleep(0.15)
+    return is_tab_selected(tab) is True
+
+
+def activate_tab(win, tab, _tab_index: int, logger: logging.Logger) -> bool:
+    """尝试把信闸标签页切为当前激活标签页并校验选中状态。
+
+    只做温和尝试（UIA Select / 无移动点击），不发全局键盘（象棋助手会抢前台，
+    键盘可能落到别的窗口）。返回值只作参考：是否真的切到控制台以页面扫描结果为准，
+    调用方在页面仍无内容时会新开标签页兜底。
+    """
+    if is_tab_selected(tab) is True:
+        return True
+    if select_tab(tab) and wait_tab_selected(tab, 1.5):
+        return True
+    logger.debug("Select 未生效，尝试点击标签页")
+    try:
+        tab.Click(simulateMove=False)
+    except Exception as exc:
+        logger.debug("点击标签页失败: %s", exc)
+    return wait_tab_selected(tab, 1.0)
+
+
+def find_dashboard_tabs():
+    """返回所有候选信闸标签页 [(窗口, 标签页, 标签序号)]，按优先级排序：
+    标题含「控制台」优先，其次当前已选中的优先。"""
+    candidates = []
+    for win in edge_windows():
+        tabs = list_tabs(win)
+        for idx, tab in enumerate(tabs):
+            name = control_name(tab)
+            low = name.lower()
+            if "信闸" not in name and "redcao" not in low:
+                continue
+            pri = (0 if "控制台" in name else 1, 0 if is_tab_selected(tab) else 1)
+            candidates.append((pri, win, tab, idx))
+    candidates.sort(key=lambda c: c[0])
+    return [(win, tab, idx) for _pri, win, tab, idx in candidates]
 
 
 def find_dashboard_tab():
@@ -290,19 +337,17 @@ def find_dashboard_tab():
     优先匹配标题含「控制台」的信闸标签页（避免误把「调用记录 · 信闸」当成控制台首页），
     没有时再退而匹配任意信闸/redcao 标签页。
     """
-    fallback = (None, None)
-    for win in edge_windows():
-        tabs = list_tabs(win)
-        for tab in tabs:
-            name = control_name(tab)
-            low = name.lower()
-            if "信闸" not in name and "redcao" not in low:
-                continue
-            if "控制台" in name:
-                return win, tab
-            if fallback == (None, None):
-                fallback = (win, tab)
-    return fallback
+    candidates = find_dashboard_tabs()
+    if candidates:
+        return candidates[0][0], candidates[0][1]
+    return None, None
+
+
+def active_tab_title(win) -> str:
+    for tab in list_tabs(win):
+        if is_tab_selected(tab) is True:
+            return control_name(tab)[:60]
+    return ""
 
 
 def goto_dashboard_via_sidebar(win, logger: logging.Logger) -> bool:
@@ -326,6 +371,40 @@ def wait_for_dashboard_tab(timeout: float):
             return win, tab
         time.sleep(0.6)
     return None, None
+
+
+def wait_for_active_dashboard_tab(timeout: float):
+    """等待一个「当前已激活」的信闸标签页（新开标签页时用，避免误取后台旧标签）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for win, tab, idx in find_dashboard_tabs():
+            if is_tab_selected(tab) is True:
+                return win, tab, idx
+        time.sleep(0.6)
+    return None, None, 0
+
+
+def open_dashboard_tab(logger: logging.Logger, timeout: float):
+    """让 Edge 新开一个信闸控制台标签页并等待它就绪（新标签会被自动激活）。"""
+    edge_exe = find_edge_exe()
+    if not edge_exe:
+        return None, None, 0
+    logger.info("打开信闸控制台标签页：%s", DASHBOARD_URL)
+    subprocess.Popen([edge_exe, DASHBOARD_URL])
+    win, tab, idx = wait_for_active_dashboard_tab(timeout)
+    if win is None:
+        # 新标签没被识别到激活态时，退回取任一候选（保留旧行为）
+        win, tab = wait_for_dashboard_tab(3.0)
+        if win is not None:
+            for i, t in enumerate(list_tabs(win)):
+                if control_name(t) == control_name(tab):
+                    idx = i
+                    break
+    return win, tab, idx
+
+
+def _has_page_content(state: dict) -> bool:
+    return bool(state["ready"] or state["signed"] or state["login"] or state["button"] is not None)
 
 
 def scan_dashboard(win):
@@ -443,19 +522,21 @@ def main(argv=None) -> int:
     _set_stage("locate_tab", edge_titles=[control_name(w)[:60] for w in edge_windows()])
 
     # 1) 找已有控制台标签页；没有就打开
-    win, tab = find_dashboard_tab()
+    candidates = find_dashboard_tabs()
     created_tab = False
     prev_selected_tab = None
-    if win is not None and tab is not None:
+    tab_index = 0
+    activated = True
+    if candidates:
+        win, tab, tab_index = candidates[0]
         logger.info("找到已打开的信闸控制台标签页")
-        tabs = list_tabs(win)
-        for t in tabs:
-            if is_tab_selected(t):
+        for t in list_tabs(win):
+            if is_tab_selected(t) is True:
                 prev_selected_tab = t
                 break
-        if is_tab_selected(tab) is False:
-            select_tab(tab)
-            time.sleep(0.5)
+        activated = activate_tab(win, tab, tab_index, logger)
+        if not activated:
+            logger.warning("信闸标签页未能切换为当前标签页（可能被浏览器挂起）")
     else:
         edge_exe = find_edge_exe()
         if not edge_exe:
@@ -466,12 +547,11 @@ def main(argv=None) -> int:
         # 记录新开标签页前当前选中的标签，结束后恢复
         for w in edge_windows():
             for t in list_tabs(w):
-                if is_tab_selected(t):
+                if is_tab_selected(t) is True:
                     prev_selected_tab = t
-        subprocess.Popen([edge_exe, DASHBOARD_URL])
+        win, tab, tab_index = open_dashboard_tab(logger, args.wait)
         created_tab = True
-        win, tab = wait_for_dashboard_tab(args.wait)
-        if win is None:
+        if tab is None:
             _set_stage("wait_tab_timeout")
             logger.error("等待信闸控制台标签页超时（%ss）", args.wait)
             return EXIT_ERROR
@@ -481,15 +561,38 @@ def main(argv=None) -> int:
         if reload_page(win, logger):
             time.sleep(2.0)
 
-    # 3) 等页面内容就绪并判定状态
-    state = wait_for_state(win, timeout=max(8, args.wait), want_signed=False)
-    _set_stage("inspect_page", page=_page_snapshot(state))
-    if not state["ready"] and not state["signed"] and state["button"] is None and not state["login"]:
+    # 3) 等页面内容就绪并判定状态（标签页未成功激活时缩短等待，尽快走新开标签页兜底）
+    first_wait = max(8, args.wait) if activated else max(6, args.wait // 2)
+    state = wait_for_state(win, timeout=first_wait, want_signed=False)
+    _set_stage("inspect_page", page=_page_snapshot(state), active_tab=active_tab_title(win))
+    if not _has_page_content(state):
         # 当前可能是站内其它页面（如「调用记录」）：点侧栏「控制台」回到首页再判定
         if goto_dashboard_via_sidebar(win, logger):
             time.sleep(2.0)
             state = wait_for_state(win, timeout=max(8, args.wait), want_signed=False)
-            _set_stage("inspect_page", page=_page_snapshot(state))
+            _set_stage("inspect_page", page=_page_snapshot(state), active_tab=active_tab_title(win))
+    if not _has_page_content(state):
+        # 页面完全无内容：多半是标签页没真正切过去 / 后台标签被挂起。
+        # 先再激活一次，仍无内容则新开一个控制台标签页重试（最可靠的自愈路径）。
+        logger.warning("信闸标签页未返回页面内容（当前标签：%s），重试切换/新开标签页", active_tab_title(win) or "未知")
+        if not activate_tab(win, tab, tab_index, logger):
+            logger.debug("重试激活信闸标签页仍未生效")
+        if not args.no_reload:
+            if reload_page(win, logger):
+                time.sleep(2.0)
+        state = wait_for_state(win, timeout=max(6, args.wait // 2), want_signed=False)
+        if not _has_page_content(state):
+            logger.info("新开信闸控制台标签页重试")
+            new_win, new_tab, new_idx = open_dashboard_tab(logger, args.wait)
+            if new_win is not None and new_tab is not None:
+                win, tab, tab_index = new_win, new_tab, new_idx
+                created_tab = True
+                state = wait_for_state(win, timeout=max(8, args.wait), want_signed=False)
+                _set_stage("inspect_page_new_tab", page=_page_snapshot(state), active_tab=active_tab_title(win))
+            else:
+                logger.error("新开信闸控制台标签页失败（超时）")
+                _set_stage("new_tab_timeout", page=_page_snapshot(state), active_tab=active_tab_title(win))
+                return EXIT_ERROR
     if state["login"] and not state["signed"] and state["button"] is None:
         _set_stage("login_required", page=_page_snapshot(state))
         logger.error("信闸控制台登录已失效：请在 Edge 里打开 %s 重新登录一次", DASHBOARD_URL)

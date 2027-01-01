@@ -73,3 +73,17 @@ Unregister-ScheduledTask -TaskName "RedcaoDailyCheckin" -Confirm:$false
 - 脚本依赖 Edge 里的登录 Cookie；Cookie 过期后需要先在 Edge 打开 <https://mail.redcao.com/dashboard> 重新登录，脚本会以退出码 2 提示。
 - 仅模拟在控制台点一次「签到领 N 次」，不绑定邮箱、不做发送、不读写邮件。
 - 仓库不包含任何账号、手机号、Cookie 或密钥。
+
+## 排障记录
+
+### 2027-01-02：标签页存在但扫描不到页面内容（exit 1 / button_missing）
+
+- 现象：00:05 计划任务找到「控制台 · 信闸」标签页、也触发了刷新，但 25s 内页面快照全为 false（`signed/login/ready/button` 均无），报「未找到签到按钮」；手动把该标签切到前台后页面可正常识别，说明不是改版也不是登录失效。
+- 原因：Edge 开了约 28 个标签（垂直标签栏），后台的信闸标签页虽能被 UIA 枚举和 `Select()`，但切过去后页面内容在 UIA 树里读不到（后台标签挂起/切换未完全生效），旧代码只切一次且不校验，直接判失败。
+- 修复（`checkin.py`）：
+  - 新增 `find_dashboard_tabs()` / `activate_tab()` / `wait_tab_selected()`：候选标签页按「标题含控制台 > 当前已选中」排序，切换后轮询校验 `IsSelected`，必要时退化为无移动点击。
+  - 不再对标签调用 `ScrollItemPattern.ScrollIntoView()`：垂直/多标签列表是虚拟化的，滚动会让 UIA 标签代理错位（实测反而切到别的标签）。
+  - 不发送全局键盘（象棋助手会抢前台，按键可能落到别的窗口）。
+  - 页面无任何内容时先重试刷新一次，仍无内容则 `open_dashboard_tab()` 新开一个控制台标签页并等待其被激活后再扫描（自愈兜底）。
+  - 工单上下文新增 `active_tab`（当前激活标签标题），便于事后定位是切换失败还是页面问题。
+- 验证：修复后 `--verbose` 复跑两次均成功（一次走「重试刷新」自愈，一次直接成功），`last_success.json` 更新、`latest_ticket.json` 清除。
